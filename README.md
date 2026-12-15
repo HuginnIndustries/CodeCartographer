@@ -609,6 +609,10 @@ For future engineering lifecycle work, start with the [product roadmap](docs/ROA
 
 Bug reports, feature requests, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, branch model, and the maintainer release process. All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md). For security issues, follow [SECURITY.md](SECURITY.md) instead of filing a public issue.
 
+## How It Was Built
+
+CodeCartographer was designed, specified, and reviewed by James Sesler, who also owns its testing and releases. AI coding agents wrote much of the implementation. Plans and design notes for larger changes are written down in [`docs/plans/`](docs/plans/) and [`docs/engineering/`](docs/engineering/). CodeCartographer has also been used to audit its own source: each run under [`self-audit/`](self-audit/) holds the full pipeline output and a `REVIEW.md` that maps its findings to issues ([how to run one](docs/self-review-prompt.md)). CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds the package and runs the invariant test suite on Node 22 and 24 and on Windows, and audits production dependencies; those test jobs are required status checks on `main`. Releases are tag-driven, and [CONTRIBUTING.md](CONTRIBUTING.md#maintainer-release-process) asks for verification through real client surfaces before each tag.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
