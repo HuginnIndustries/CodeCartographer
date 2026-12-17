@@ -352,7 +352,12 @@ export function parseSimpleYaml(raw: string): unknown {
 			const blockIndent = countIndent(blockLine);
 			if (blockIndent <= baseIndent) break;
 			contentIndent ??= blockIndent;
-			blockLines.push(blockLine.slice(Math.min(contentIndent, blockIndent)));
+			// A line short of the content indent is not content, even when it
+			// sits deeper than the parent: it ends the body and is left for
+			// the caller, which rejects it as misplaced (or skips it, if it is
+			// a comment). Slicing it at its own indent kept it as text (#479).
+			if (blockIndent < contentIndent) break;
+			blockLines.push(blockLine.slice(contentIndent));
 			index++;
 		}
 		// The body's last line break belongs to the scalar even when the next
