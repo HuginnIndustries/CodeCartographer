@@ -233,6 +233,50 @@ test("a block scalar header followed by `#` with no space is rejected, as YAML r
 	assert.equal(parseSimpleYaml("a: b >#x\n").a, "b >#x");
 });
 
+// ---------- block scalar bodies less indented than their content (#479) ----------
+//
+// A block scalar's content indent is the indentation indicator, or else the
+// first nonblank line's indentation. A later line indented less than that,
+// but still deeper than the parent node, is not content: it ends the body,
+// and YAML then rejects it as a misplaced line. Slicing each line at the
+// smaller of the two indents accepted it as content instead, and a
+// less-indented comment line was read as text. Expected values and
+// rejections below are yaml@2.9.0's for the same documents; the line numbers
+// are this parser's, naming the misplaced line.
+
+test("a block scalar line less indented than the detected content indent is rejected (#479)", () => {
+	// The issue's example.
+	assert.throws(() => parseSimpleYaml("a: |\n   one\n  two\n"), /^Error: YAML line 3: /);
+	assert.throws(() => parseSimpleYaml("a: >\n   one\n  two\n"), /^Error: YAML line 3: /, "folded");
+	assert.throws(() => parseSimpleYaml("a: |-\n    deep\n  one\n"), /^Error: YAML line 3: /, "strip");
+	assert.throws(() => parseSimpleYaml("a: |\n   one\n  two\nb: x\n"), /^Error: YAML line 3: /, "before a sibling");
+	assert.throws(() => parseSimpleYaml("a: |\n   one\n\n  two\n"), /^Error: YAML line 4: /, "after a blank line");
+	assert.throws(() => parseSimpleYaml("a: |\n    one\n  two: x\n"), /^Error: YAML line 3: /, "a line shaped like a key");
+	assert.throws(() => parseSimpleYaml("outer:\n  a: |\n      one\n    two\n  b: x\n"), /^Error: YAML line 4: /, "nested mapping");
+	assert.throws(() => parseSimpleYaml("outer:\n  a: |\n      one\n    b: x\n"), /^Error: YAML line 4: /, "nested mapping, a line shaped like a key");
+	assert.throws(() => parseSimpleYaml("items:\n  - |\n      one\n    two\n  - next\n"), /^Error: YAML line 4: /, "sequence item");
+	assert.throws(() => parseSimpleYaml("- |\n    one\n  two\n"), /^Error: YAML line 3: /, "top-level sequence item");
+	assert.throws(() => parseSimpleYaml("items:\n  - text: |\n        one\n      two\n    tail: t\n"), /^Error: YAML line 4: /, "first key of an item");
+	// A line no deeper than the parent still ends the body, as it always did.
+	assert.deepEqual(parseSimpleYaml("a: |\n   one\nb: x\n"), { a: "one\n", b: "x" });
+});
+
+test("a block scalar line less indented than the declared indentation indicator is rejected (#479)", () => {
+	assert.throws(() => parseSimpleYaml("a: |2\n  one\n two\n"), /^Error: YAML line 3: /);
+	// A first line short of the declared indent is not content either.
+	assert.throws(() => parseSimpleYaml("a: |3\n  one\n"), /^Error: YAML line 2: /, "first line");
+	assert.throws(() => parseSimpleYaml("a: |2\n one\n"), /^Error: YAML line 2: /, "first line, one column short");
+	assert.throws(() => parseSimpleYaml("items:\n  - |2\n     one\n   two\n"), /^Error: YAML line 4: /, "sequence item");
+	// Exactly the declared indent is content, spaces past it included.
+	assert.deepEqual(parseSimpleYaml("items:\n  - text: |1\n      one\n     two\n").items, [{ text: " one\ntwo\n" }]);
+});
+
+test("a comment line less indented than a block scalar's content ends the body (#479)", () => {
+	assert.deepEqual(parseSimpleYaml("a: |\n   one\n  # c\nb: x\n"), { a: "one\n", b: "x" });
+	assert.deepEqual(parseSimpleYaml("a: |\n   one\n  # c\n"), { a: "one\n" });
+	assert.deepEqual(parseSimpleYaml("a: |2\n  one\n # c\nb: x\n"), { a: "one\n", b: "x" }, "declared indent");
+});
+
 // A block scalar can also open a sequence item. Supporting it only as a mapping
 // value (#211) left `- >-` still failing with the same indentation error, which
 // is what a real handoff hit: an LLM writing a `decisions:` list reaches for
