@@ -136,6 +136,103 @@ test("a value that merely starts with a block indicator is still a plain scalar"
 	assert.equal(parseSimpleYaml("k: > not a header\n").k, "> not a header");
 });
 
+// ---------- block scalar divergences from YAML (#470) ----------
+//
+// A differential run against yaml@2.9.0 found four: keep chomping lost the
+// final line break whenever another entry followed, an indentation indicator
+// (`>2`, `|1`) stayed in the text, a block with no body read as "\n", and a
+// header with an unspaced `#` was accepted as a plain value. Expected values
+// below are what yaml@2.9.0 returns for the same documents.
+
+test("keep chomping keeps the final line break when a sibling key or item follows (#470)", () => {
+	// The issue's example, verbatim.
+	assert.deepEqual(parseSimpleYaml("a: |+\n  line one\n  line two\nb: x\n"), { a: "line one\nline two\n", b: "x" });
+	assert.deepEqual(parseSimpleYaml("a: >+\n  line one\n  line two\nb: x\n"), { a: "line one line two\n", b: "x" });
+	assert.equal(parseSimpleYaml("a: |+\n  one\n\n\nb: x\n").a, "one\n\n\n", "trailing blank lines are kept too");
+	assert.equal(parseSimpleYaml("outer:\n  a: |+\n    one\n  b: x\n").outer.a, "one\n", "nested mapping");
+	assert.deepEqual(parseSimpleYaml("items:\n  - |+\n    one\n  - next\n").items, ["one\n", "next"], "sequence item");
+	assert.deepEqual(parseSimpleYaml("items:\n  - text: >+\n      one\n    tail: t\n").items, [{ text: "one\n", tail: "t" }], "first key of an item");
+	assert.deepEqual(parseSimpleYaml("items:\n  - id: x\n    text: |+\n      one\n  - next\n").items, [{ id: "x", text: "one\n" }, "next"], "later key before the next item");
+	assert.equal(parseSimpleYaml("a: |+\n  one\n\n# c\nb: x\n").a, "one\n\n", "a comment line ends the body without taking its line break");
+	assert.equal(parseSimpleYaml("a: |+\n  one").a, "one\n", "end of input without a newline, as clip already does");
+	assert.equal(parseSimpleYaml("a: |+\n\n\nb: x\n").a, "\n\n", "a literal body of blank lines");
+	assert.equal(parseSimpleYaml("a: >+\n\nb: x\n").a, "\n", "a folded body of blank lines");
+	// Clip and strip were already right before a sibling; pin them.
+	assert.equal(parseSimpleYaml("a: |\n  one\n\nb: x\n").a, "one\n");
+	assert.equal(parseSimpleYaml("a: >-\n  one\n\nb: x\n").a, "one");
+});
+
+test("an explicit indentation indicator sets the content indent instead of staying in the text (#470)", () => {
+	assert.deepEqual(parseSimpleYaml("a: >2\n  line one\n  line two\nb: x\n"), { a: "line one line two\n", b: "x" });
+	assert.equal(parseSimpleYaml("a: |1\n  one\n  two\n").a, " one\n two\n", "spaces past the declared indent are content");
+	assert.equal(parseSimpleYaml("a: |2\n    code\n  text\n").a, "  code\ntext\n", "a first line deeper than the indent keeps its extra spaces");
+	assert.equal(parseSimpleYaml("a: |2\n\n    x\n").a, "\n  x\n", "a leading blank line");
+	for (const [header, expected] of [["|2-", "one"], ["|-2", "one"], ["|1+", " one\n\n"], ["|+1", " one\n\n"]]) {
+		assert.equal(parseSimpleYaml(`a: ${header}\n  one\n\nb: x\n`).a, expected, `header ${header}`);
+	}
+	assert.equal(parseSimpleYaml("a: |2- # note\n   one\nb: x\n").a, " one", "indicators followed by a comment");
+	// The indent is relative to the node the scalar belongs to: the dash's
+	// column for an item, the key's column for an item's key.
+	assert.deepEqual(parseSimpleYaml("items:\n  - |1\n     one\n  - next\n").items, ["  one\n", "next"]);
+	assert.deepEqual(parseSimpleYaml("items:\n  - text: |1\n      one\n    tail: t\n").items, [{ text: " one\n", tail: "t" }]);
+	assert.equal(parseSimpleYaml("outer:\n  a: >1\n    one\n    two\n").outer.a, " one\n two\n", "more-indented folded lines keep their breaks");
+});
+
+test("folded more-indented lines keep the line break on both sides of a blank line (#470)", () => {
+	// Reached through an indicator (`>1` makes every line more-indented) and
+	// through ordinary auto-detected folded blocks holding an indented snippet.
+	assert.equal(parseSimpleYaml("a: >1\n   one\n\n   two\n").a, "  one\n\n  two\n");
+	assert.equal(parseSimpleYaml("a: >\n  intro\n    one\n\n    two\n").a, "intro\n  one\n\n  two\n");
+	assert.equal(parseSimpleYaml("a: >-\n  one\n\n  two\n").a, "one\ntwo", "ordinary lines still fold a blank line to one break");
+});
+
+// Leading blank lines of a folded block are kept, one line break each, ahead
+// of the first line. They were counted as pending breaks but not written
+// before the first line, so they leaked into the break after it: `one two`
+// read as `one\ntwo`. Expected values are yaml@2.9.0's (#478).
+test("folded block scalars keep their leading blank lines (#478)", () => {
+	// The issue's example.
+	assert.equal(parseSimpleYaml("a: >\n\n  one\n  two\n").a, "\none two\n");
+	// Through an indentation indicator, with a more-indented first line.
+	assert.equal(parseSimpleYaml("a: >2\n\n   lead\n  text\n").a, "\n lead\ntext\n");
+	assert.equal(parseSimpleYaml("a: >\n\n\n  one\n  two\n").a, "\n\none two\n", "two leading blank lines");
+	assert.equal(parseSimpleYaml("a: >\n  \n  one\n").a, "\none\n", "a whitespace-only leading line");
+	assert.equal(parseSimpleYaml("a: >1\n\n   one\n").a, "\n  one\n");
+	assert.equal(parseSimpleYaml("a: >\n\n  one\n\n  two\n").a, "\none\ntwo\n", "a later blank line still folds to one break");
+	assert.equal(parseSimpleYaml("a: >-\n\n  one\n").a, "\none", "strip");
+	assert.deepEqual(parseSimpleYaml("a: >+\n\n  one\nb: x\n"), { a: "\none\n", b: "x" }, "keep, before a sibling");
+	assert.deepEqual(parseSimpleYaml("items:\n  - >\n\n    one\n  - next\n").items, ["\none\n", "next"], "sequence item");
+	assert.deepEqual(parseSimpleYaml("items:\n  - text: >-\n\n      one\n    tail: t\n").items, [{ text: "\none", tail: "t" }], "first key of an item");
+});
+
+test("a block scalar with no body is an empty string (#470)", () => {
+	for (const header of [">", ">-", ">+", "|", "|-", "|+", "|2", ">1-"]) {
+		assert.equal(parseSimpleYaml(`a: ${header}\n`).a, "", `${header} at the end of input`);
+		assert.equal(parseSimpleYaml(`a: ${header}`).a, "", `${header} with no final newline`);
+		assert.deepEqual(parseSimpleYaml(`a: ${header}\nb: x\n`), { a: "", b: "x" }, `${header} before a sibling`);
+		assert.deepEqual(parseSimpleYaml(`items:\n  - ${header}\n  - next\n`).items, ["", "next"], `${header} as an item`);
+		assert.deepEqual(parseSimpleYaml(`items:\n  - text: ${header}\n    tail: t\n`).items, [{ text: "", tail: "t" }], `${header} on an item's first key`);
+	}
+	for (const header of [">", ">-", "|", "|-"]) {
+		assert.equal(parseSimpleYaml(`a: ${header}\n\n\nb: x\n`).a, "", `${header}: blank lines alone are not content`);
+	}
+});
+
+test("a block scalar header followed by `#` with no space is rejected, as YAML rejects it (#470)", () => {
+	for (const doc of ["a: >#x\n", "a: |#x\n  one\n", "a: |-#x\n  one\n", "a: >2#x\n  one\n", "a: |+1#\n  one\n"]) {
+		assert.throws(() => parseSimpleYaml(doc), /^Error: YAML line 1: .*space before "#"/, JSON.stringify(doc));
+	}
+	assert.throws(() => parseSimpleYaml("items:\n  - >#x\n"), /^Error: YAML line 2: .*space before "#"/, "sequence item");
+	assert.throws(() => parseSimpleYaml("items:\n  - text: |#x\n"), /^Error: YAML line 2: .*space before "#"/, "first key of an item");
+	assert.throws(() => parseSimpleYaml("items:\n  - id: q\n    text: >-#x\n"), /^Error: YAML line 3: .*space before "#"/, "later key of an item");
+	// A spaced comment is a valid header; quoted and inline text is not a header.
+	assert.equal(parseSimpleYaml("a: > # note\n  one\n").a, "one\n");
+	assert.equal(parseSimpleYaml("a: >	# note\n  one\n").a, "one\n");
+	assert.equal(parseSimpleYaml('a: ">#x"\n').a, ">#x");
+	assert.equal(parseSimpleYaml("a: '|#x'\n").a, "|#x");
+	assert.equal(parseSimpleYaml("a: b >#x\n").a, "b >#x");
+});
+
 // A block scalar can also open a sequence item. Supporting it only as a mapping
 // value (#211) left `- >-` still failing with the same indentation error, which
 // is what a real handoff hit: an LLM writing a `decisions:` list reaches for

@@ -154,7 +154,8 @@ export function parseYamlScalar(rawValue: string): unknown {
 }
 
 /**
- * Block scalar header: the `|`/`>` style plus an optional chomping indicator.
+ * Block scalar header: the `|`/`>` style plus optional chomping and
+ * indentation indicators, in either order (`|2-` and `|-2` are the same).
  *
  * Folded (`>`) is supported because a handoff is usually written by a model,
  * and a model reaching for a wrapped prose field reaches for `>-` — the field
@@ -167,18 +168,42 @@ interface BlockScalarHeader {
 	literal: boolean;
 	/** `-` strip, `+` keep, `` clip (a single trailing newline). */
 	chomp: "strip" | "keep" | "clip";
+	/**
+	 * The explicit indentation indicator (`>2`, `|1`): content columns past
+	 * the parent node's own column, or null to detect them from the first
+	 * nonblank line. Without it a block whose first line starts with spaces
+	 * cannot be written, and the indicator was kept as text (#470).
+	 */
+	indent: number | null;
 }
+
+const BLOCK_SCALAR_INDICATORS = String.raw`[|>](?:[-+][1-9]?|[1-9][-+]?)?`;
+const BLOCK_SCALAR_HEADER = new RegExp(`^${BLOCK_SCALAR_INDICATORS}$`);
+const BLOCK_SCALAR_HEADER_UNSPACED_COMMENT = new RegExp(`^${BLOCK_SCALAR_INDICATORS}#`);
 
 function parseBlockScalarHeader(rawValue: string): BlockScalarHeader | null {
 	// YAML allows a comment after the header (`description: >  # note`).
 	// Matching the raw text missed it, and the value fell through to the plain
 	// path with the indicator kept as its first word (#459).
-	const match = /^([|>])([-+]?)$/.exec(stripYamlComment(rawValue).trim());
-	if (!match) return null;
+	const header = stripYamlComment(rawValue).trim();
+	if (!BLOCK_SCALAR_HEADER.test(header)) return null;
+	const chomp = /[-+]/.exec(header)?.[0];
+	const indent = /[1-9]/.exec(header)?.[0];
 	return {
-		literal: match[1] === "|",
-		chomp: match[2] === "-" ? "strip" : match[2] === "+" ? "keep" : "clip",
+		literal: header[0] === "|",
+		chomp: chomp === "-" ? "strip" : chomp === "+" ? "keep" : "clip",
+		indent: indent === undefined ? null : Number(indent),
 	};
+}
+
+/**
+ * Whether the value is a block scalar header run straight into a `#`
+ * (`>#x`). A comment needs whitespace before it, so YAML rejects this. Read
+ * as a plain scalar it was accepted as the text ">#x", which hid a header
+ * whose comment was meant to be stripped (#470).
+ */
+function isBlockScalarHeaderWithUnspacedComment(rawValue: string): boolean {
+	return BLOCK_SCALAR_HEADER_UNSPACED_COMMENT.test(rawValue.trim());
 }
 
 /**
@@ -201,13 +226,20 @@ function foldBlockLines(blockLines: readonly string[]): string {
 		}
 		const moreIndented = /^[ \t]/.test(line);
 		if (!started) {
-			result = line;
+			// Leading blank lines are kept, one break each, and the break
+			// after them does not fold. Left pending, they leaked into the
+			// break after the first line instead (#478).
+			result = "\n".repeat(pendingBreaks) + line;
+			pendingBreaks = 0;
 			started = true;
 			previousMoreIndented = moreIndented;
 			continue;
 		}
 		if (pendingBreaks > 0) {
-			result += "\n".repeat(pendingBreaks);
+			// Only a break between two ordinary lines folds away. Beside a
+			// more-indented line it is kept, ahead of the blank lines' own
+			// breaks, so a blank line inside an indented snippet survives.
+			result += "\n".repeat(pendingBreaks + (moreIndented || previousMoreIndented ? 1 : 0));
 			pendingBreaks = 0;
 		} else if (moreIndented || previousMoreIndented) {
 			result += "\n";
@@ -218,14 +250,18 @@ function foldBlockLines(blockLines: readonly string[]): string {
 		previousMoreIndented = moreIndented;
 	}
 
-	return started ? result + "\n".repeat(pendingBreaks) : "";
+	// A body of blank lines has nothing to fold: it keeps its breaks, as a
+	// literal body does.
+	return started ? result + "\n".repeat(pendingBreaks) : blockLines.join("\n");
 }
 
 function applyBlockScalar(blockLines: readonly string[], header: BlockScalarHeader): string {
 	const content = header.literal ? blockLines.join("\n") : foldBlockLines(blockLines);
 	if (header.chomp === "keep") return content;
 	const stripped = content.replace(/\n+$/, "");
-	return header.chomp === "strip" ? stripped : `${stripped}\n`;
+	// Clip keeps one final break, but only after content: a block with no
+	// body is "", not "\n" (#470).
+	return header.chomp === "strip" || stripped === "" ? stripped : `${stripped}\n`;
 }
 
 export function parseSimpleYaml(raw: string): unknown {
@@ -301,9 +337,11 @@ export function parseSimpleYaml(raw: string): unknown {
 	 * the mapping path had it, a handoff whose `decisions:` list used `- >-`
 	 * still failed with the indentation error that #211 was supposed to end.
 	 */
-	const collectBlockScalarLines = (baseIndent: number): string[] => {
+	const collectBlockScalarLines = (baseIndent: number, header: BlockScalarHeader): string[] => {
 		const blockLines: string[] = [];
-		let contentIndent: number | null = null;
+		// An indentation indicator counts from the column of the node the
+		// scalar belongs to: the key for `key: |2`, the dash for `- |2`.
+		let contentIndent: number | null = header.indent === null ? null : baseIndent + header.indent;
 		while (index < lines.length) {
 			const blockLine = lines[index] ?? "";
 			if (blockLine.trim() === "") {
@@ -317,7 +355,21 @@ export function parseSimpleYaml(raw: string): unknown {
 			blockLines.push(blockLine.slice(Math.min(contentIndent, blockIndent)));
 			index++;
 		}
+		// The body's last line break belongs to the scalar even when the next
+		// key or item, not the end of input, is what ends the body. Splitting
+		// on newlines leaves that break as a trailing "" only at the end of
+		// input, so keep chomping lost it before every sibling (#470). A last
+		// line with no newline at the end of input gets one too, as yaml@2 and
+		// clip chomping already give it.
+		if (blockLines.length > 0 && (index < lines.length || blockLines.at(-1) !== "")) blockLines.push("");
 		return blockLines;
+	};
+
+	/** Reject `>#x`: the line just consumed holds it, so name that line. */
+	const rejectUnspacedHeaderComment = (rawValue: string): void => {
+		if (isBlockScalarHeaderWithUnspacedComment(rawValue)) {
+			fail(index - 1, 'a comment after a block scalar header needs a space before "#"');
+		}
 	};
 
 	/**
@@ -329,8 +381,9 @@ export function parseSimpleYaml(raw: string): unknown {
 	 * knew nothing of block scalars and kept the `>` as text (#459).
 	 */
 	const parseEntryValue = (rawValue: string, keyIndent: number, continuationIndent: number = keyIndent): unknown => {
+		rejectUnspacedHeaderComment(rawValue);
 		const blockHeader = parseBlockScalarHeader(rawValue);
-		if (blockHeader) return applyBlockScalar(collectBlockScalarLines(keyIndent), blockHeader);
+		if (blockHeader) return applyBlockScalar(collectBlockScalarLines(keyIndent, blockHeader), blockHeader);
 		return parseScalarWithContinuation(rawValue, continuationIndent);
 	};
 
@@ -466,9 +519,10 @@ export function parseSimpleYaml(raw: string): unknown {
 				continue;
 			}
 
+			rejectUnspacedHeaderComment(rawItem);
 			const itemBlockHeader = parseBlockScalarHeader(rawItem);
 			if (itemBlockHeader) {
-				result.push(applyBlockScalar(collectBlockScalarLines(indent), itemBlockHeader));
+				result.push(applyBlockScalar(collectBlockScalarLines(indent, itemBlockHeader), itemBlockHeader));
 				continue;
 			}
 
