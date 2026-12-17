@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format is based on 
 
 ## [Unreleased]
 
+## [0.27.1] — 2026-12-17
+
 ### Security
 
 - Refresh the lockfile to pick up patched production dependencies. Pi 1.10.0 still pins vulnerable `minimatch` and `semver`, so the root install temporarily overrides those two transitive dependencies to patched versions. npm does not apply a dependency's overrides to consumers: Pi hosts must manage their own dependency updates or overrides.
