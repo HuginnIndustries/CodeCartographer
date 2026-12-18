@@ -60,15 +60,20 @@ jobs:
       - name: Smoke test the packed tarball
         timeout-minutes: 10
         run: node scripts/smoke-mcp.mjs --tarball "${{ steps.pack.outputs.tarball }}"
-      - name: Verify npm authentication
+      - name: Verify npm authentication (token fallback)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::error::NPM_TOKEN secret is empty or unavailable to this workflow run" >&2
-            exit 1
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            if ! npm whoami --registry https://registry.npmjs.org/; then
+              echo "::warning::NPM_TOKEN is invalid; trying GitHub OIDC trusted publishing"
+              unset NODE_AUTH_TOKEN
+              rm -f "$NPM_CONFIG_USERCONFIG"
+            fi
+          else
+            unset NODE_AUTH_TOKEN
+            rm -f "$NPM_CONFIG_USERCONFIG"
           fi
-          npm whoami --registry https://registry.npmjs.org/
       - name: Publish to npm (idempotent)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -76,7 +81,14 @@ jobs:
           VERSION="${{ steps.meta.outputs.version }}"
           if npm view "codecartographer-pi@$VERSION" version >/dev/null 2>&1; then
             echo "codecartographer-pi@$VERSION is already on the npm registry; skipping publish"
+          elif [ -n "${NODE_AUTH_TOKEN:-}" ] && npm whoami --registry https://registry.npmjs.org/ >/dev/null 2>&1; then
+            npm publish --registry https://registry.npmjs.org/ --provenance --access public
           else
+            # npm >=11.5.1 exchanges this job's id-token for npm's short-lived
+            # publish credential. The package must have this repository's
+            # release.yml configured as a trusted publisher in npm settings.
+            unset NODE_AUTH_TOKEN
+            rm -f "$NPM_CONFIG_USERCONFIG"
             npm publish --registry https://registry.npmjs.org/ --provenance --access public
           fi
       # The GitHub Release runs straight after npm publish and before the MCP
